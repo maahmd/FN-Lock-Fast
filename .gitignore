@@ -1,0 +1,18 @@
+### ج) ملف التجاهل: `.gitignore`
+يمنع رفع ملف `config.ini` الشخصي أو الملفات التنفيذية المؤقتة إلى المستودع عن طريق الخطأ.
+
+```gitignore
+# Build outputs
+dist/
+*.exe
+*.zip
+*.lnk
+SHA256SUMS.txt
+
+# Personal local config
+config.ini
+
+# OS & Editor files
+.vscode/
+Thumbs.db
+desktop.ini
