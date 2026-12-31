@@ -28,24 +28,37 @@ jobs:
           $compilerDir = Join-Path $work "ahk2exe"
           New-Item -ItemType Directory -Force -Path $ahkDir, $compilerDir, "dist" | Out-Null
 
-          # 1. Download latest stable AutoHotkey v2 portable zip
-          $ahkZip = Join-Path $work "ahk-v2.zip"
-          Invoke-WebRequest -Uri "https://www.autohotkey.com/download/ahk-v2.zip" -OutFile $ahkZip
-          Expand-Archive -Path $ahkZip -DestinationPath $ahkDir -Force
-
-          # 2. Download latest Ahk2Exe compiler release from GitHub
-          $headers = @{
+          $apiHeaders = @{
             Authorization = "Bearer $env:GH_TOKEN"
             "User-Agent"  = "FN-Lock-Fast-CI"
           }
-          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/AutoHotkey/Ahk2Exe/releases/latest" -Headers $headers
-          $asset = $release.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
-          if (-not $asset) {
+          $dlHeaders = @{
+            "User-Agent" = "FN-Lock-Fast-CI"
+          }
+
+          # 1. Download latest stable AutoHotkey v2 portable zip directly from GitHub Releases
+          $ahkRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/AutoHotkey/AutoHotkey/releases/latest" -Headers $apiHeaders
+          $ahkAsset = $ahkRelease.assets | Where-Object { $_.name -like "AutoHotkey_2.*.zip" } | Select-Object -First 1
+          if (-not $ahkAsset) {
+            $ahkAsset = $ahkRelease.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
+          }
+          if (-not $ahkAsset) {
+            throw "Could not find AutoHotkey v2 zip asset in latest GitHub release."
+          }
+
+          $ahkZip = Join-Path $work "ahk-v2.zip"
+          Invoke-WebRequest -Uri $ahkAsset.browser_download_url -Headers $dlHeaders -OutFile $ahkZip
+          Expand-Archive -Path $ahkZip -DestinationPath $ahkDir -Force
+
+          # 2. Download latest Ahk2Exe compiler release from GitHub
+          $compilerRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/AutoHotkey/Ahk2Exe/releases/latest" -Headers $apiHeaders
+          $compilerAsset = $compilerRelease.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
+          if (-not $compilerAsset) {
             throw "Could not find Ahk2Exe zip asset in latest release."
           }
 
           $compilerZip = Join-Path $work "ahk2exe.zip"
-          Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $compilerZip
+          Invoke-WebRequest -Uri $compilerAsset.browser_download_url -Headers $dlHeaders -OutFile $compilerZip
           Expand-Archive -Path $compilerZip -DestinationPath $compilerDir -Force
 
           # 3. Locate AutoHotkey64.exe and Ahk2Exe.exe dynamically
