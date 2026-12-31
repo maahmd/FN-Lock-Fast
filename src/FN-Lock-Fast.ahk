@@ -44,7 +44,6 @@ LoadOrCreateConfig()
 InitHotkeys()
 BuildTrayMenu()
 UpdateTrayTip()
-return
 
 ; ==============================================================================
 ; Dynamic Hotkeys (Zero #HotIf hook overhead, FKey buttons remain 100% native)
@@ -119,14 +118,88 @@ HandleKey(keyName, *) {
 }
 
 ; ==============================================================================
-; WMI Brightness Controller (Single shared cache, debounced, sleep-safe retry)
+; Brightness Controller (Windows Power API primary + WMI fallback, throttled)
 ; ==============================================================================
 class BrightnessController {
     static wmi := ""
     static method := ""
     static pendingTarget := -1
     static lastTick := 0
+    static lastWriteTick := 0
+    static applying := false
+    static timerArmed := false
+    static dirty := false
+    static subVideoGuid := ""
+    static brightGuid := ""
     static applyTimer := ObjBindMethod(BrightnessController, "ApplyPending")
+
+    static EnsureGuids() {
+        if !IsObject(this.subVideoGuid) {
+            this.subVideoGuid := Buffer(16, 0)
+            DllCall("ole32\CLSIDFromString", "WStr", "{7516b95f-f776-4464-8c53-06167f40cc99}", "Ptr", this.subVideoGuid, "Int")
+        }
+        if !IsObject(this.brightGuid) {
+            this.brightGuid := Buffer(16, 0)
+            DllCall("ole32\CLSIDFromString", "WStr", "{aded5e82-b909-4619-9949-f5d71dac0bcb}", "Ptr", this.brightGuid, "Int")
+        }
+    }
+
+    static GetPowerMode() {
+        buf := Buffer(12, 0)
+        if DllCall("kernel32\GetSystemPowerStatus", "Ptr", buf, "Int") {
+            acLine := NumGet(buf, 0, "UChar")
+            if (acLine = 1)
+                return "AC"
+            if (acLine = 0)
+                return "DC"
+        }
+        return "BOTH"
+    }
+
+    static ReadViaPowerApi(&outVal) {
+        this.EnsureGuids()
+        activeGuid := 0
+        if (DllCall("powrprof\PowerGetActiveScheme", "Ptr", 0, "Ptr*", &activeGuid, "UInt") != 0 || !activeGuid)
+            return false
+        try {
+            val := 0
+            fn := (this.GetPowerMode() = "DC") ? "powrprof\PowerReadDCValueIndex" : "powrprof\PowerReadACValueIndex"
+            if (DllCall(fn, "Ptr", 0, "Ptr", activeGuid, "Ptr", this.subVideoGuid, "Ptr", this.brightGuid, "UInt*", &val, "UInt") = 0) {
+                if (val <= 100) {
+                    outVal := Integer(val)
+                    return true
+                }
+            }
+            return false
+        } finally {
+            DllCall("kernel32\LocalFree", "Ptr", activeGuid)
+        }
+    }
+
+    static SetViaPowerApi(target) {
+        this.EnsureGuids()
+        activeGuid := 0
+        if (DllCall("powrprof\PowerGetActiveScheme", "Ptr", 0, "Ptr*", &activeGuid, "UInt") != 0 || !activeGuid)
+            return false
+        try {
+            mode := this.GetPowerMode()
+            okWrite := false
+            if (mode = "AC") {
+                okWrite := (DllCall("powrprof\PowerWriteACValueIndex", "Ptr", 0, "Ptr", activeGuid, "Ptr", this.subVideoGuid, "Ptr", this.brightGuid, "UInt", target, "UInt") = 0)
+            } else if (mode = "DC") {
+                okWrite := (DllCall("powrprof\PowerWriteDCValueIndex", "Ptr", 0, "Ptr", activeGuid, "Ptr", this.subVideoGuid, "Ptr", this.brightGuid, "UInt", target, "UInt") = 0)
+            } else {
+                r1 := DllCall("powrprof\PowerWriteACValueIndex", "Ptr", 0, "Ptr", activeGuid, "Ptr", this.subVideoGuid, "Ptr", this.brightGuid, "UInt", target, "UInt")
+                r2 := DllCall("powrprof\PowerWriteDCValueIndex", "Ptr", 0, "Ptr", activeGuid, "Ptr", this.subVideoGuid, "Ptr", this.brightGuid, "UInt", target, "UInt")
+                okWrite := (r1 = 0 && r2 = 0)
+            }
+            if !okWrite
+                return false
+            return (DllCall("powrprof\PowerSetActiveScheme", "Ptr", 0, "Ptr", activeGuid, "UInt") = 0)
+        } finally {
+            DllCall("kernel32\LocalFree", "Ptr", activeGuid)
+        }
+    }
 
     static GetWMI() {
         if !IsObject(this.wmi)
@@ -140,6 +213,9 @@ class BrightnessController {
     }
 
     static ReadCurrent() {
+        val := 0
+        if this.ReadViaPowerApi(&val)
+            return val
         for attempt in [1, 2] {
             try {
                 for monitor in this.GetWMI().ExecQuery("SELECT CurrentBrightness FROM WmiMonitorBrightness")
@@ -153,29 +229,7 @@ class BrightnessController {
         }
     }
 
-    static Adjust(delta) {
-        try {
-            now := A_TickCount
-            if (this.pendingTarget >= 0 && this.pendingTarget <= 100 && (now - this.lastTick) < 1500)
-                current := this.pendingTarget
-            else
-                current := this.ReadCurrent()
-
-            target := Max(0, Min(100, current + delta))
-            this.pendingTarget := target
-            this.lastTick := A_TickCount
-            ShowBrightnessOSD(target)
-            SetTimer(this.applyTimer, -25)
-        } catch {
-            ShowBrightnessOSD(0, true)
-        }
-    }
-
-    static ApplyPending() {
-        target := this.pendingTarget
-        if (target < 0 || target > 100)
-            return
-
+    static SetViaWmi(target) {
         for attempt in [1, 2] {
             try {
                 if !IsObject(this.method) {
@@ -187,11 +241,71 @@ class BrightnessController {
                 if !IsObject(this.method)
                     throw Error("No WMI brightness method found")
                 this.method.WmiSetBrightness(0, target)
-                return
+                return true
             } catch {
                 this.ResetCache()
                 if (attempt = 2)
-                    ShowBrightnessOSD(0, true)
+                    return false
+            }
+        }
+        return false
+    }
+
+    static Adjust(delta) {
+        try {
+            now := A_TickCount
+            if (this.pendingTarget >= 0 && this.pendingTarget <= 100 && (now - this.lastTick) < 800)
+                current := this.pendingTarget
+            else
+                current := this.ReadCurrent()
+
+            target := Max(0, Min(100, current + delta))
+            this.pendingTarget := target
+            this.lastTick := A_TickCount
+            ShowBrightnessOSD(target)
+
+            if (this.applying) {
+                this.dirty := true
+            } else if (!this.timerArmed) {
+                elapsed := A_TickCount - this.lastWriteTick
+                delay := (elapsed >= 40) ? 1 : (40 - elapsed)
+                this.timerArmed := true
+                SetTimer(this.applyTimer, -delay)
+            }
+        } catch {
+            ShowBrightnessOSD(0, true)
+        }
+    }
+
+    static ApplyPending() {
+        this.timerArmed := false
+        if (this.applying) {
+            this.dirty := true
+            return
+        }
+        target := this.pendingTarget
+        if (target < 0 || target > 100)
+            return
+
+        this.applying := true
+        this.dirty := false
+
+        try {
+            ok := this.SetViaPowerApi(target)
+            if !ok
+                ok := this.SetViaWmi(target)
+
+            this.lastWriteTick := A_TickCount
+            if !ok
+                ShowBrightnessOSD(0, true)
+        } finally {
+            this.applying := false
+            if (this.dirty || this.pendingTarget != target) {
+                this.dirty := false
+                if (!this.timerArmed) {
+                    this.timerArmed := true
+                    SetTimer(this.applyTimer, -40)
+                }
             }
         }
     }
@@ -381,8 +495,8 @@ WriteDefaultConfig() {
     [Keys]
     ; Built-in actions:
     ;   FKey            = Send standard F-key unchanged (not hooked)
-    ;   BrightnessDown  = Decrease laptop screen brightness (WMI on demand)
-    ;   BrightnessUp    = Increase laptop screen brightness (WMI on demand)
+    ;   BrightnessDown  = Decrease laptop screen brightness (Power API / WMI)
+    ;   BrightnessUp    = Increase laptop screen brightness (Power API / WMI)
     ;   TaskView        = Windows Task View (Win+Tab)
     ;   SnippingTool    = Windows Snipping Tool (Win+Shift+S)
     ;   MediaPrev       = Previous track
