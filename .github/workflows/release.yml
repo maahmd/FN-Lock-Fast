@@ -18,109 +18,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download AutoHotkey v2 & Ahk2Exe and Compile
+      - name: Install AutoHotkey v2 and Compile
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
-          $work = Join-Path $env:RUNNER_TEMP "ahk_build"
-          $ahkDir = Join-Path $work "ahk"
-          $compilerDir = Join-Path $ahkDir "Compiler"
-          New-Item -ItemType Directory -Force -Path $ahkDir, $compilerDir, "dist" | Out-Null
+          choco install autohotkey -y --no-progress
 
-          $apiHeaders = @{
-            Authorization = "Bearer $env:GH_TOKEN"
-            "User-Agent"  = "FN-Lock-Fast-CI"
-          }
-          $dlHeaders = @{
-            "User-Agent" = "FN-Lock-Fast-CI"
-          }
-
-          # 1. Download latest stable AutoHotkey v2 portable zip from GitHub Releases
-          $ahkRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/AutoHotkey/AutoHotkey/releases/latest" -Headers $apiHeaders
-          Write-Host "AutoHotkey release: $($ahkRelease.tag_name)"
-          $ahkAsset = $ahkRelease.assets | Where-Object { $_.name -like "AutoHotkey_2.*.zip" } | Select-Object -First 1
-          if (-not $ahkAsset) {
-            $ahkAsset = $ahkRelease.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
-          }
-          if (-not $ahkAsset) {
-            throw "Could not find AutoHotkey v2 zip asset in latest GitHub release."
-          }
-
-          $ahkZip = Join-Path $work "ahk-v2.zip"
-          Invoke-WebRequest -Uri $ahkAsset.browser_download_url -Headers $dlHeaders -OutFile $ahkZip
-          Expand-Archive -Path $ahkZip -DestinationPath $ahkDir -Force
-
-          # 2. Download latest Ahk2Exe into the official Compiler subfolder
-          $compilerRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/AutoHotkey/Ahk2Exe/releases/latest" -Headers $apiHeaders
-          Write-Host "Ahk2Exe release: $($compilerRelease.tag_name)"
-          $compilerAsset = $compilerRelease.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
-          if (-not $compilerAsset) {
-            throw "Could not find Ahk2Exe zip asset in latest release."
-          }
-
-          $compilerZip = Join-Path $work "ahk2exe.zip"
-          Invoke-WebRequest -Uri $compilerAsset.browser_download_url -Headers $dlHeaders -OutFile $compilerZip
-          Expand-Archive -Path $compilerZip -DestinationPath $compilerDir -Force
-
-          # 3. Locate AutoHotkey64.exe and Ahk2Exe.exe
-          $baseExe = (Get-ChildItem -Path $ahkDir -Recurse -Filter "AutoHotkey64.exe" | Select-Object -First 1).FullName
-          $ahk2exe = (Get-ChildItem -Path $compilerDir -Recurse -Filter "Ahk2Exe.exe" | Select-Object -First 1).FullName
+          $ahkRoot = "C:\Program Files\AutoHotkey"
+          $baseExe = (Get-ChildItem -Path $ahkRoot -Recurse -Filter "AutoHotkey64.exe" | Select-Object -First 1).FullName
+          $ahk2exe = (Get-ChildItem -Path $ahkRoot -Recurse -Filter "Ahk2Exe.exe" | Select-Object -First 1).FullName
           if (-not $baseExe -or -not $ahk2exe) {
-            throw "Build tools missing. baseExe=$baseExe | ahk2exe=$ahk2exe"
+            throw "AutoHotkey tools not found in $ahkRoot. baseExe=$baseExe | ahk2exe=$ahk2exe"
           }
 
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           $inFile = (Resolve-Path "src\FN-Lock-Fast.ahk").Path
           $outFile = Join-Path (Resolve-Path "dist").Path "FN-Lock-Fast.exe"
 
-          # 4. Pre-validate AHK v2 syntax directly (fast fail with exact error output)
-          $valOut = Join-Path $work "validate_out.txt"
-          $valErr = Join-Path $work "validate_err.txt"
-          $valProc = Start-Process -FilePath $baseExe `
-            -ArgumentList @("/validate", "/ErrorStdOut=UTF-8", "`"$inFile`"") `
-            -RedirectStandardOutput $valOut `
-            -RedirectStandardError $valErr `
-            -PassThru
-          if (-not $valProc.WaitForExit(30000)) {
-            try { $valProc.Kill() } catch {}
-            throw "AutoHotkey syntax validation timed out."
-          }
-          $valProc.WaitForExit()
-          if (Test-Path $valOut) { Get-Content $valOut }
-          if (Test-Path $valErr) { Get-Content $valErr }
-          if ($valProc.ExitCode -ne 0) {
-            throw "AutoHotkey syntax validation failed with exit code $($valProc.ExitCode)"
-          }
-          Write-Host "Syntax validation passed."
-
-          # 5. Compile script to standalone 64-bit EXE without console deadlock
-          $stdOut = Join-Path $work "ahk2exe_out.txt"
-          $stdErr = Join-Path $work "ahk2exe_err.txt"
-          $proc = Start-Process -FilePath $ahk2exe `
-            -ArgumentList @("/in", "`"$inFile`"", "/out", "`"$outFile`"", "/base", "`"$baseExe`"", "/silent", "verbose") `
-            -WorkingDirectory (Split-Path $ahk2exe -Parent) `
-            -RedirectStandardOutput $stdOut `
-            -RedirectStandardError $stdErr `
-            -PassThru
-          if (-not $proc.WaitForExit(90000)) {
-            try { $proc.Kill() } catch {}
-            Get-Process -Name "AutoHotkey64","Ahk2Exe" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            if (Test-Path $stdOut) { Get-Content $stdOut }
-            if (Test-Path $stdErr) { Get-Content $stdErr }
-            throw "Ahk2Exe timed out after 90 seconds."
-          }
-          $proc.WaitForExit()
-          if (Test-Path $stdOut) { Get-Content $stdOut }
-          if (Test-Path $stdErr) { Get-Content $stdErr }
-          if ($proc.ExitCode -ne 0) {
-            throw "Ahk2Exe failed with exit code $($proc.ExitCode)"
-          }
-          if (-not (Test-Path $outFile)) {
-            throw "Compiled executable was not generated."
+          & $ahk2exe /in $inFile /out $outFile /base $baseExe /silent verbose
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $outFile)) {
+            throw "Ahk2Exe failed with exit code $LASTEXITCODE"
           }
 
-          # 6. Package portable archive and SHA-256 checksums
           Compress-Archive -Path $outFile, "README.md", "LICENSE" -DestinationPath "dist\FN-Lock-Fast-Portable.zip" -Force
           $hashes = Get-FileHash -Path $outFile, "dist\FN-Lock-Fast-Portable.zip" -Algorithm SHA256 | ForEach-Object {
             "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)"
