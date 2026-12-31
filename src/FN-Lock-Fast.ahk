@@ -8,7 +8,7 @@
 #Requires AutoHotkey v2.0
 #SingleInstance Force
 #MaxThreadsPerHotkey 1
-#MenuMaskKey vkE8
+A_MenuMaskKey := "vkE8"
 ListLines false
 KeyHistory 0
 SendMode "Input"
